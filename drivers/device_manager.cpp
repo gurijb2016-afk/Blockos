@@ -1105,6 +1105,10 @@ extern "C" bool blockos_space_init(EFI_SYSTEM_TABLE* st) {
     return true;
 }
 
+struct StatusSnap { uint32_t magic; uint32_t heartbeat; uint32_t watchdog; uint32_t secure; uint16_t year; uint8_t mo,day,hour,min,sec; };
+static StatusSnap g_status_snap{};
+static volatile bool g_status_ready = false;
+
 extern "C" void blockos_space_tick(uint64_t now_ms) {
     static uint64_t last_ms = 0;
     if (!last_ms) last_ms = now_ms;
@@ -1122,9 +1126,9 @@ extern "C" void blockos_space_tick(uint64_t now_ms) {
         state_commit(g_secure_boot ? 0x1u : 0u);
         struct { uint16_t y; uint8_t mo,d,h,m,s; } now{};
         rtc_read(&now.y,&now.mo,&now.d,&now.h,&now.m,&now.s);
-        if (g_ground_port) {
-            struct { uint32_t magic; uint32_t heartbeat; uint32_t watchdog; uint32_t secure; uint16_t year; uint8_t mo,day,hour,min,sec; } t{0x42544C4Du,g_watchdog_heartbeat,g_watchdog_resets,g_secure_boot?1u:0u,now.y,now.mo,now.d,now.h,now.m,now.s};
-            send_frame(SPACE_T_STATUS,&t,sizeof(t));
+        if (g_ground_port) {   /* ISR: snapshot only; blockos_space_flush() sends it in task context */
+            g_status_snap = StatusSnap{0x42544C4Du,g_watchdog_heartbeat,g_watchdog_resets,g_secure_boot?1u:0u,now.y,now.mo,now.d,now.h,now.m,now.s};
+            g_status_ready = true;
         }
     }
     /* A live tick is itself the watchdog heartbeat. */
@@ -1134,6 +1138,14 @@ extern "C" void blockos_space_tick(uint64_t now_ms) {
 extern "C" bool blockos_space_recovery_requested() { return g_recovery_requested; }
 extern "C" bool blockos_space_secure_boot() { return g_secure_boot_known && g_secure_boot; }
 extern "C" void blockos_space_idle() { idle_once(); }
+
+/* Task-context half of the 1 Hz status telemetry. Called from syscall entry and idle sleeps,
+ * never from the timer interrupt. */
+extern "C" void blockos_space_flush(void) {
+    if (!g_status_ready) return;
+    g_status_ready = false;
+    send_frame(SPACE_T_STATUS, &g_status_snap, sizeof(g_status_snap));
+}
 extern "C" bool blockos_space_ecc64(uint64_t* value, uint8_t ecc, bool* corrected) { return ecc_check64(value,ecc,corrected); }
 extern "C" uint8_t blockos_space_ecc64_encode(uint64_t value) { return ecc_encode64(value); }
 extern "C" uint32_t blockos_space_crc32(const void* data, size_t len) { return crc32(data,len); }

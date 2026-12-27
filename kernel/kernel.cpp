@@ -1,3 +1,5 @@
+#include "progress_watch.hpp"
+#include "pe_loader.hpp"
 #include "drivers/hardware_autoprobe.hpp"
 #include "allocator.hpp"
 extern uint64_t g_pml4_skips;
@@ -48,6 +50,10 @@ extern "C" volatile uint64_t blockos_fault_seen;
 extern "C" volatile uint64_t blockos_fault_error;
 extern "C" volatile uint64_t blockos_fault_rip;
 extern "C" volatile uint64_t blockos_fault_cr2;
+extern "C" volatile uint64_t blockos_fault_bt[12];
+extern "C" volatile uint64_t blockos_fault_bt_count;
+extern "C" volatile uint64_t blockos_fault_proc[5];
+extern "C" volatile uint64_t blockos_fault_proc_valid;
 extern "C" bool blockos_space_init(EFI_SYSTEM_TABLE*);
 extern "C" bool blockos_storage_init();
 extern "C" bool blockos_space_recovery_requested();
@@ -465,7 +471,7 @@ static void* g_flush_backbuf = nullptr;
 static void flush_console();
 
 static Console* g_console_sink = nullptr;
-static Keymap g_tty_keymap;
+static Keymap g_tty_keymap;   /* layout is selected at runtime in efi_main: static ctors do not run here */
 
 static void console_sink(const char* data, size_t length, void*)
 {
@@ -571,6 +577,14 @@ static void route_keyboard_event_to_tty(
 
 static volatile bool g_display_owned = false;
 extern "C" void blockos_display_claim(void) { g_display_owned = true; }
+/* GOP geometry for the DRM blit (set once the framebuffer is known). */
+static uint32_t g_gop_width = 0, g_gop_height = 0, g_gop_stride_px = 0;
+extern "C" void blockos_gop_geometry(uint32_t* w, uint32_t* h, uint32_t* stride_px)
+{
+    if (w) *w = g_gop_width;
+    if (h) *h = g_gop_height;
+    if (stride_px) *stride_px = g_gop_stride_px;
+}
 extern "C" void blockos_display_release(void) { g_display_owned = false; }
 
 static void service_tty_input()
@@ -1070,6 +1084,8 @@ static void configure_pci_ecam(EFI_SYSTEM_TABLE* table)
 
 /* crt0-efi-x86_64 calls efi_main with the System V ABI (rdi/rsi), so this must
  * NOT be ms_abi (EFIAPI) even though GNU_EFI_USE_MS_ABI is defined. */
+extern "C" int linuxkpi_selftest(void);
+
 extern "C" EFI_STATUS efi_main(
     EFI_HANDLE ImageHandle,
     EFI_SYSTEM_TABLE* SystemTable)
@@ -1264,6 +1280,8 @@ extern "C" EFI_STATUS efi_main(
     allocator::init(
         heapbuf,
         heap_size);
+
+    linuxkpi_selftest();
 
     // Discover PCIe ECAM from ACPI MCFG before leaving firmware services.
     configure_pci_ecam(SystemTable);
@@ -1526,6 +1544,7 @@ extern "C" EFI_STATUS efi_main(
      * boot_error_halt() needs a live Console reference, and the VFS mount
      * can fail before userspace or TTY initialization is complete. */
     static Console console;
+    pe_loader::g_console_out = [](const char* text) { console.print(text); };
 
     if (have_gop)
     {
@@ -1604,6 +1623,70 @@ extern "C" EFI_STATUS efi_main(
                 "/devices/display",
                 di);
         }
+
+        /* Session basics: systemd/D-Bus read /etc/machine-id, XDG clients use /run/user/<uid>. */
+        if (!vfs::exists("/etc"))
+            vfs::create_directory("/etc");
+        if (!vfs::exists("/etc/machine-id"))
+        {
+            static const char machine_id[] = "b10cb10cb10cb10cb10cb10cb10cb10c\n";
+            vfs::write_file("/etc/machine-id",
+                            reinterpret_cast<const uint8_t*>(machine_id),
+                            sizeof(machine_id) - 1);
+        }
+        if (!vfs::exists("/root"))
+            vfs::create_directory("/root");
+        if (!vfs::exists("/run"))
+            vfs::create_directory("/run");
+        if (!vfs::exists("/run/user"))
+            vfs::create_directory("/run/user");
+        if (!vfs::exists("/run/user/0"))
+            vfs::create_directory("/run/user/0");
+        /* D-Bus system bus socket directory. */
+        if (!vfs::exists("/run/dbus"))
+            vfs::create_directory("/run/dbus");
+        /* NetworkManager runtime directories (pid file, devices, conf.d). */
+        if (!vfs::exists("/run/NetworkManager"))
+            vfs::create_directory("/run/NetworkManager");
+        if (!vfs::exists("/run/NetworkManager/conf.d"))
+            vfs::create_directory("/run/NetworkManager/conf.d");
+        if (!vfs::exists("/run/NetworkManager/devices"))
+            vfs::create_directory("/run/NetworkManager/devices");
+        /* Per-user and system cache/state directories that KDE and fontconfig expect to exist and be writable. */
+        const char* boot_dirs[] = { "/var", "/var/cache", "/var/cache/fontconfig", "/.cache", "/.cache/fontconfig",
+                                    "/.local", "/.local/state", "/.config" };
+        for (const char* d : boot_dirs) if (!vfs::exists(d)) vfs::create_directory(d);
+        /* Minimal fontconfig configuration so the default config loads (no font directories yet). */
+        if (!vfs::exists("/etc/fonts")) vfs::create_directory("/etc/fonts");
+        if (!vfs::exists("/etc/fonts/fonts.conf")) {
+            static const char fc_conf[] = "<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"fonts.dtd\">\n<fontconfig>\n  <cachedir>/.cache/fontconfig</cachedir>\n</fontconfig>\n";
+            vfs::write_file("/etc/fonts/fonts.conf", (const uint8_t*)fc_conf, sizeof(fc_conf) - 1);
+        }
+
+        /* DRM-style GPU node for userspace (libdrm / kwin): same GOP framebuffer as /devices/display. */
+        vfs::create_directory("/devices/dri");
+        if (!vfs::is_device("/devices/dri/card0"))
+        {
+            vfs::DeviceNodeInfo di{};
+
+            di.type = vfs::DEVICE_GPU;
+            di.device_id = 1;
+            di.base = (uint64_t)(uintptr_t)fb.Base;
+            di.size = dinfo.framebuffer_size;
+
+            g_gop_width = fb.Width;
+            g_gop_height = fb.Height;
+            g_gop_stride_px = fb.PixelsPerScanLine;
+            vfs::create_device_node("/devices/dri/card0", di);
+        }
+        /* libdrm opens /dev/dri/card0 by name: point it at the GPU node. */
+        if (!vfs::exists("/dev")) vfs::create_directory("/dev");
+        if (!vfs::exists("/dev/dri")) vfs::create_directory("/dev/dri");
+        if (!vfs::exists("/dev/dri/card0")) vfs::create_symlink("/devices/dri/card0", "/dev/dri/card0");
+        /* The same GPU node serves as the render node: libdrm enumerates /dev/dri/renderD128 for render devices. */
+        if (!vfs::exists("/dev/dri/renderD128")) vfs::create_symlink("/devices/dri/card0", "/dev/dri/renderD128");
+        /* fbdev node for Qt linuxfb (QT_QPA_FB_FBDEV default /dev/fb0): same GOP framebuffer. */
+        if (!vfs::exists("/dev/fb0")) vfs::create_symlink("/devices/display", "/dev/fb0");
 
         if (!vfs::is_device("/devices/x11-input"))
         {
@@ -1844,13 +1927,15 @@ extern "C" EFI_STATUS efi_main(
      */
     service_tty_input();
 
+    g_tty_keymap.set_hungarian(true);   /* Hungarian QWERTZ TTY layout */
+    progress::arm();
     process::run(
         shell_process);
 
     /* Do not fail silently if the first userspace process returns. If it
      * ended on a CPU exception, say what happened. */
     {
-        static char fault_msg[480];
+        static char fault_msg[1024];
         if (blockos_fault_seen != 0)
         {
             static const char hex[] = "0123456789abcdef";
@@ -1912,6 +1997,23 @@ extern "C" EFI_STATUS efi_main(
                 put_hex(pos, allocator::heap_begin());
                 put(pos, " ava=");
                 put_hex(pos, g_alias_first_va);
+            }
+            if (blockos_fault_proc_valid) {
+                put(pos, " pid=");
+                put_hex(pos, blockos_fault_proc[0]);
+                put(pos, " brk=");
+                put_hex(pos, blockos_fault_proc[1]);
+                put(pos, "/");
+                put_hex(pos, blockos_fault_proc[2]);
+                put(pos, "/");
+                put_hex(pos, blockos_fault_proc[3]);
+                put(pos, " mmap=");
+                put_hex(pos, blockos_fault_proc[4]);
+            }
+            put(pos, " bt=");
+            for (uint64_t i = 0; i < blockos_fault_bt_count && i < 12; ++i) {
+                put(pos, " ");
+                put_hex(pos, blockos_fault_bt[i]);
             }
             fault_msg[pos] = 0;
             boot_error_halt(console, fault_msg);

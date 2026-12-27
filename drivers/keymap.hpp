@@ -178,6 +178,43 @@ static_assert(scan_shift[0x1E] == 'A', "shifted home row shifted");
 static_assert(scan_shift[0x2C] == 'Z', "shifted bottom row shifted");
 static_assert(scan_shift[0x35] == '?', "shifted punctuation shifted");
 
+// Hungarian (QWERTZ) layout: overrides on top of the US tables above.
+// Non-ASCII characters are single ISO-8859-2 bytes (the terminal font is Latin-2).
+// UNVERIFIED against a physical Hungarian keyboard: transcribed from the standard layout.
+struct HuKey
+{
+    uint8_t sc;
+    char base;
+    char shift;
+};
+
+static constexpr HuKey kHuKeys[] = {
+    {0x29, '0', static_cast<char>(0xA7)},           // grave: 0 / section sign
+    {0x02, '1', '\''},
+    {0x03, '2', '"'},
+    {0x04, '3', '+'},
+    {0x05, '4', '!'},
+    {0x06, '5', '%'},
+    {0x07, '6', '/'},
+    {0x08, '7', '='},
+    {0x09, '8', '('},
+    {0x0A, '9', ')'},
+    {0x0B, static_cast<char>(0xF6), static_cast<char>(0xD6)}, // o-umlaut
+    {0x0C, static_cast<char>(0xFC), static_cast<char>(0xDC)}, // u-umlaut
+    {0x0D, static_cast<char>(0xF3), static_cast<char>(0xD3)}, // o-acute
+    {0x15, 'z', 'Z'},                                          // QWERTZ: z here, y moved
+    {0x1A, static_cast<char>(0xF5), static_cast<char>(0xD5)}, // o-double-acute
+    {0x1B, static_cast<char>(0xFA), static_cast<char>(0xDA)}, // u-acute
+    {0x27, static_cast<char>(0xE9), static_cast<char>(0xC9)}, // e-acute
+    {0x28, static_cast<char>(0xE1), static_cast<char>(0xC1)}, // a-acute
+    {0x2B, static_cast<char>(0xFB), static_cast<char>(0xDB)}, // u-double-acute
+    {0x2C, 'y', 'Y'},
+    {0x33, ',', '?'},
+    {0x34, '.', ':'},
+    {0x35, '-', '_'},
+    {0x56, static_cast<char>(0xED), static_cast<char>(0xCD)}, // i-acute (extra key)
+};
+
 class Keymap
 {
    public:
@@ -279,7 +316,7 @@ class Keymap
 
         if (event.scancode != 0)
         {
-            char base_char = scan_base[event.scancode];
+            char base_char = base_of(event.scancode);
             if (base_char == 0)
             {
                 return key_press;
@@ -289,11 +326,11 @@ class Keymap
 
             if (is_alpha && (caps_lock_ ^ caps_held ^ shift_pressed_))
             {
-                key_press.ch = scan_shift[event.scancode];
+                key_press.ch = shift_of(event.scancode);
             }
             else
             {
-                key_press.ch = shift_pressed_ ? scan_shift[event.scancode] : base_char;
+                key_press.ch = shift_pressed_ ? shift_of(event.scancode) : base_char;
             }
 
             key_press.key = NonCharacterKey::None;
@@ -302,7 +339,26 @@ class Keymap
         return key_press;
     }
 
+    void set_hungarian(bool on) { hungarian_ = on; }
+    bool hungarian() const { return hungarian_; }
+
    private:
+    char base_of(uint8_t sc) const
+    {
+        if (hungarian_)
+            for (const HuKey& k : kHuKeys)
+                if (k.sc == sc) return k.base;
+        return scan_base[sc];
+    }
+    char shift_of(uint8_t sc) const
+    {
+        if (hungarian_)
+            for (const HuKey& k : kHuKeys)
+                if (k.sc == sc) return k.shift;
+        return scan_shift[sc];
+    }
+
+    bool hungarian_ = false;
     bool shift_pressed_ = false;
     bool ctrl_pressed_ = false;
     bool alt_pressed_ = false;

@@ -75,7 +75,8 @@ CXXFLAGS := \
 	-fno-delete-null-pointer-checks \
 	-MMD \
 	-MP \
-	-Iinclude
+	-Iinclude \
+	-Ilinuxkpi
 
 # ============================================================
 # Floating-point flags for libc/src/math.cpp
@@ -132,7 +133,8 @@ SRC_DIRS := \
 	userspace/crt \
 	userspace/ldso \
 	userspace/libc \
-	net
+	net \
+	linuxkpi
 
 S_SRC_DIRS := \
 	drivers \
@@ -632,3 +634,18 @@ server-profile-check: server-profile
 # ============================================================
 
 -include $(DEP)
+
+HOSTCXX ?= g++
+
+# Host-side unit tests (no VM, no kernel build): safety primitives, progress monitor, keymap.
+.PHONY: test
+test:
+	mkdir -p build/host
+	$(HOSTCXX) -std=c++17 -O2 -Wall -Wextra -o build/host/test_safety tests/host/test_safety.cpp
+	$(HOSTCXX) -std=c++17 -O2 -Wall -Wextra -o build/host/test_progress tests/host/test_progress.cpp
+	$(HOSTCXX) -std=c++17 -O2 -Wall -Wextra -Idrivers -o build/host/test_keymap tests/host/test_keymap.cpp
+	$(HOSTCXX) -std=c++17 -O2 -Wall -Wextra -o build/host/test_audit tests/host/test_audit.cpp
+	./build/host/test_safety
+	./build/host/test_progress
+	./build/host/test_keymap
+	./build/host/test_audit

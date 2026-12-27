@@ -2,6 +2,8 @@
 #include "process.hpp"
 #include "arch/86_64x/paging.hpp"
 #include "tls.hpp"
+#include "drivers/serial.hpp"
+#include "progress_watch.hpp"
 #include <string.h>
 extern "C" uint64_t timer_uptime_ms();
 extern "C" void blockos_space_tick(uint64_t now_ms);
@@ -69,6 +71,24 @@ static void wake_timed_tasks() {
     }
 }
 
+/*
+ * FXSAVE image of a freshly started task: FCW=0x037F, MXCSR=0x1F80
+ * (all exceptions masked, default rounding). Built once from the
+ * hardware defaults so no hand-written offsets are needed.
+ */
+static const uint8_t* default_fpu_area() {
+    alignas(16) static uint8_t area[512];
+    static bool ready = false;
+    if (!ready) {
+        asm volatile("fninit" ::: "memory");
+        uint32_t mxcsr = 0x1F80;
+        asm volatile("ldmxcsr %0" :: "m"(mxcsr));
+        process::fpu_save_area(area);
+        ready = true;
+    }
+    return area;
+}
+
 static process::Process* pick_next(process::Process* skip) {
     size_t n = process::slot_count();
     for (size_t i = 0; i < n; i++) {
@@ -101,6 +121,11 @@ static void switch_to(process::Process* from, const TrapFrame* from_state,
         }
         return;
     }
+    /* The live FPU/SSE registers belong to `from` (the task that trapped). */
+    if (from) {
+        process::fpu_save_area(from->fpu_state);
+        from->fpu_valid = true;
+    }
     if (from && from->state == process::State::RUNNING) {
         from->saved_frame = *from_state;
         from->frame_valid = true;
@@ -110,6 +135,12 @@ static void switch_to(process::Process* from, const TrapFrame* from_state,
     to->wake_deadline_ms = 0;
     process::set_current(to);
     *out = to->saved_frame;
+    if (to->fpu_valid) {
+        process::fpu_restore_area(to->fpu_state);
+    } else {
+        process::fpu_restore_area(default_fpu_area());
+        to->fpu_valid = true;
+    }
     paging::switch_pml4(to->pml4);
     tls::activate_for_process(to->fs_base);
 }
@@ -121,11 +152,13 @@ bool on_timer(InterruptFrame* f) {
     const uint64_t now_ms = timer_uptime_ms();
     blockos_space_tick(now_ms);
     wake_timed_tasks();
+    progress::tick(now_ms);
+    if ((f->cs & 3) == 3) progress::note();  /* user code was running: progress */
     if ((f->cs & 3) != 3) return false;  /* kernel was running - see note above */
 
     process::Process* cur = process::current();
     process::Process* next = pick_next(cur);
-    if (!next) return false;             /* nothing else runnable */
+    if (!next) { progress::note_idle(); return false; }  /* nothing runnable: idle, not hung */
 
     TrapFrame cur_state, next_state;
     to_trap(f, &cur_state);
