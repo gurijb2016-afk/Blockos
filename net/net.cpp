@@ -7,12 +7,54 @@
 #include "ipv6.hpp"
 #include "ethernet.hpp"
 #include "../drivers/virtio_net_driver.hpp"
+#include "../drivers/pci.hpp"
+#include "../drivers/net/intel_e1000.hpp"
+
+// NIC backend selection. The e1000 path is the verified ping path under QEMU; virtio-net is kept
+// for reference but its TX completion does not work yet (see notes). Comment out to use virtio-net.
+#define BLOCKOS_NET_E1000 1
+#if defined(BLOCKOS_NET_E1000)
+namespace nicsel {
+bool init() {
+    for (uint8_t s = 0; s < 32; ++s) {
+        uint16_t v = pci_cfg_read16(0, s, 0, 0x00);
+        uint16_t d = pci_cfg_read16(0, s, 0, 0x02);
+        if (v == 0x8086 && (d == 0x100E || d == 0x100F || d == 0x10D3 || d == 0x153A)) {
+            return intel_e1000::init(0, s, 0);
+        }
+    }
+    return false;
+}
+bool get_mac(uint8_t m[6]) {
+    if (!intel_e1000::ready()) return false;
+    intel_e1000::get_mac(m);
+    return true;
+}
+bool send(const void* d, unsigned l) { return intel_e1000::send(static_cast<const uint8_t*>(d), l); }
+int recv(void* b, unsigned c) {
+    size_t n = 0;
+    if (!intel_e1000::receive(static_cast<uint8_t*>(b), c, &n)) return 0;
+    return static_cast<int>(n);
+}
+}
+#define NIC_INIT() nicsel::init()
+#define NIC_GET_MAC(m) nicsel::get_mac(m)
+#define NIC_SEND(d, l) nicsel::send((d), (l))
+#define NIC_RECV(b, c) nicsel::recv((b), (c))
+#else
+#define NIC_INIT() virtio_net::init()
+#define NIC_GET_MAC(m) virtio_net::get_mac_address(m)
+#define NIC_SEND(d, l) virtio_net::send_packet((d), (l))
+#define NIC_RECV(b, c) virtio_net::receive_packet((b), (c))
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
 namespace blockos::net {
+
+uint64_t g_rx_frames = 0;   /* frames pulled from the NIC by poll() (diagnostics) */
 
 namespace {
 
@@ -110,7 +152,7 @@ void init()
     // Initialize VirtIO network device
     // --------------------------------------------------------
 
-    if (!virtio_net::init())
+    if (!NIC_INIT())
     {
         return;
     }
@@ -121,7 +163,7 @@ void init()
 
     uint8_t mac[6]{};
 
-    if (!virtio_net::get_mac_address(mac))
+    if (!NIC_GET_MAC(mac))
     {
         return;
     }
@@ -155,7 +197,7 @@ void poll()
     for (;;)
     {
         int received =
-            virtio_net::receive_packet(
+            NIC_RECV(
                 packet,
                 sizeof(packet)
             );
@@ -163,6 +205,7 @@ void poll()
         if (received <= 0)
             break;
 
+        ++g_rx_frames;
         ethernet_receive(
             packet,
             static_cast<size_t>(received)
@@ -248,7 +291,7 @@ bool ethernet_send(
         );
     }
 
-    return virtio_net::send_packet(
+    return NIC_SEND(
         frame,
         static_cast<unsigned>(
             ETH_HEADER_SIZE + payload_len

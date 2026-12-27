@@ -37,6 +37,9 @@ int connect(int fd,const IPv4Address& addr,uint16_t port) {
     if(sockets[fd].type!=SOCK_STREAM) return -1;
     int h=tcp_connect(addr,port);
     if(h<0) return -1;
+    /* Drive the stack until the three-way handshake completes (or give up). */
+    for(int spin=0; spin<3000000 && !tcp_is_established(h); ++spin) poll();
+    if(!tcp_is_established(h)){ tcp_close(h); return -1; }
     sockets[fd].transport=h;
     return 0;
 }

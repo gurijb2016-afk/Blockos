@@ -21,10 +21,18 @@ bool elf_loader::load_elf64_into(
     uint64_t fixed_base,
     LoadResult* out)
 {
+    /* Pages already mapped for this image (see the shared-page note in the load loop). */
+    constexpr size_t MAX_MAPPED_PAGES = 4096;
+    static uint64_t mapped_va[MAX_MAPPED_PAGES];
+    static void* mapped_page[MAX_MAPPED_PAGES];
+    static uint64_t mapped_flags[MAX_MAPPED_PAGES];
+    size_t mapped_count = 0;
+
     if (!buf || size < sizeof(Ehdr) || !out || !pml4) return false;
     memset(out, 0, sizeof(*out));
 
     const Ehdr* e = (const Ehdr*)buf;
+    out->linux_abi = (e->id[7] == 3);
     if (e->id[0]!=0x7f||e->id[1]!='E'||e->id[2]!='L'||e->id[3]!='F'||e->id[4]!=2||e->id[5]!=1) return false;
     if (e->machine!=EM_X86_64||(e->type!=ET_EXEC&&e->type!=ET_DYN)||e->version!=1) return false;
     if (e->ehsize<sizeof(Ehdr)||e->phentsize!=sizeof(Phdr)||e->phnum==0||e->phnum>128) return false;
@@ -85,9 +93,26 @@ bool elf_loader::load_elf64_into(
         if (!(p.flags & PF_X)) flags |= NX;
 
         for (uint64_t va = base; va < end; va += PAGE) {
-            void* page = paging::alloc_page();
-            if (!page) return false;
-            if (!paging::map_4k(pml4, va, (uint64_t)(uintptr_t)page, flags)) return false;
+            /* Adjacent segments can share a page (text end / data start). Reuse the page
+             * already mapped for this image, or the earlier segment's bytes are lost. */
+            void* page = nullptr;
+            size_t idx = mapped_count;
+            for (size_t k = 0; k < mapped_count; ++k)
+                if (mapped_va[k] == va) { idx = k; break; }
+            if (idx < mapped_count) {
+                page = mapped_page[idx];
+                mapped_flags[idx] |= flags;
+            } else {
+                page = paging::alloc_page();
+                if (!page) return false;
+                memset(page, 0, PAGE);  /* bss and the page tail must read as zero */
+                if (mapped_count >= MAX_MAPPED_PAGES) return false;
+                mapped_va[mapped_count] = va;
+                mapped_page[mapped_count] = page;
+                mapped_flags[mapped_count] = flags;
+                ++mapped_count;
+            }
+            if (!paging::map_4k(pml4, va, (uint64_t)(uintptr_t)page, mapped_flags[idx])) return false;
 
             uint64_t page_lo = va, page_hi = va + PAGE;
             uint64_t src_lo = seg_vaddr, src_hi = seg_vaddr + p.filesz;
@@ -178,7 +203,16 @@ uint64_t elf_loader::build_initial_stack(
         return 0;
 
     uint8_t* p = (uint8_t*)top_page;
-    size_t off = 0;
+
+    /* Layout (high to low): strings at the top of the page, then the argc/argv/envp/auxv
+     * table below them, then the initial stack pointer. The stack grows down from the table,
+     * so the strings must sit above it, not below. */
+    size_t str_total = 0;
+    for (int i = 0; i < argc; i++) str_total += strlen(argv[i]) + 1;
+    for (int i = 0; i < envc; i++) str_total += strlen(envp[i]) + 1;
+    if (str_total > PAGE) return 0;
+    size_t str_start = (PAGE - str_total) & ~size_t(7);
+    size_t off = str_start;
 
     if (argc < 0) argc = 0;
     if (envc < 0) envc = 0;
@@ -207,19 +241,25 @@ uint64_t elf_loader::build_initial_stack(
         off += len;
     }
 
-    off = (off + 7) & ~size_t(7);
-
-    constexpr int AUXC = 7; // AT_PHDR, AT_PHENT, AT_PHNUM, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_NULL
+    // AT_PHDR, AT_PHENT, AT_PHNUM, AT_BASE, AT_ENTRY, AT_PAGESZ, AT_HWCAP, AT_CLKTCK,
+    // AT_PLATFORM, AT_RANDOM, AT_SECURE, AT_UID, AT_EUID, AT_GID, AT_EGID, AT_EXECFN,
+    // AT_HWCAP2, AT_NULL   (glibc's getauxval() needs these; missing ones fail with ENOENT)
+    constexpr int AUXC = 18;
+    constexpr size_t EXTRA = 32; // 16 bytes AT_RANDOM data + "x86_64" string
     size_t table_bytes =
         8 +
         (size_t)(argc + 1) * 8 +
         (size_t)(envc + 1) * 8 +
-        (size_t)AUXC * 16;
+        (size_t)AUXC * 16 +
+        EXTRA;
 
-    if (off + table_bytes > PAGE) return 0;
+    if (table_bytes + 16 > str_start) return 0;
 
-    size_t table_off = (PAGE - table_bytes) & ~size_t(15);
-    if (table_off < off) return 0;
+    size_t table_off = (str_start - table_bytes) & ~size_t(15);
+    size_t extra_off = table_off + table_bytes - EXTRA;
+    // AT_RANDOM bytes (fixed pattern: only used for the stack canary / pointer guard)
+    for (int i = 0; i < 16; i++) p[extra_off + i] = (uint8_t)(0xA5 ^ (i * 37));
+    memcpy(p + extra_off + 16, "x86_64", 7);
 
     uint64_t* tbl = (uint64_t*)(p + table_off);
     size_t idx = 0;
@@ -239,6 +279,17 @@ uint64_t elf_loader::build_initial_stack(
     put_aux(7 /*AT_BASE*/,   interp_base);
     put_aux(9 /*AT_ENTRY*/,  main_image.entry);
     put_aux(6 /*AT_PAGESZ*/, PAGE);
+    put_aux(16 /*AT_HWCAP*/,   0);
+    put_aux(17 /*AT_CLKTCK*/,  100);
+    put_aux(15 /*AT_PLATFORM*/, top_vaddr + extra_off + 16);
+    put_aux(25 /*AT_RANDOM*/,  top_vaddr + extra_off);
+    put_aux(23 /*AT_SECURE*/,  0);
+    put_aux(11 /*AT_UID*/,     0);
+    put_aux(12 /*AT_EUID*/,    0);
+    put_aux(13 /*AT_GID*/,     0);
+    put_aux(14 /*AT_EGID*/,    0);
+    put_aux(31 /*AT_EXECFN*/,  argc > 0 ? argv_vaddrs[0] : 0);
+    put_aux(26 /*AT_HWCAP2*/,  0);
     put_aux(0 /*AT_NULL*/,   0);
 
     return top_vaddr + table_off;

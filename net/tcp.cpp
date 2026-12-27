@@ -208,7 +208,7 @@ uint16_t tcp_checksum(const IPv4Address& src,
     while (sum >> 16)
         sum = (sum & 0xFFFFu) + (sum >> 16);
 
-    return uint16_t(~sum);
+    return htons(static_cast<uint16_t>(~sum));
 }
 
 void clear_connection(Conn& c) {
@@ -1138,11 +1138,17 @@ int tcp_receive(int handle,
         rx_available(c);
 
     if (!available) {
-
-        if (c.state == TcpState::CloseWait)
-            return 0;
-
-        return 0;
+        /* No data yet on an open connection: EAGAIN. Closed/closing: EOF (0). */
+        switch (c.state) {
+            case TcpState::CloseWait:
+            case TcpState::LastAck:
+            case TcpState::Closing:
+            case TcpState::TimeWait:
+            case TcpState::Closed:
+                return 0;
+            default:
+                return -1;
+        }
     }
 
     if (len > available)
@@ -1157,6 +1163,10 @@ int tcp_receive(int handle,
     rx_reset_if_empty(c);
 
     return int(len);
+}
+
+bool tcp_is_established(int handle) {
+    return handle >= 0 && handle < MAX_CONNECTIONS && conns[handle].used && conns[handle].state == TcpState::Established;
 }
 
 int tcp_close(int handle) {

@@ -158,6 +158,7 @@ static void enable_pci_bus_master(uint8_t bus, uint8_t slot, uint8_t fn)
     uint16_t cmd = pci_cfg_read16(bus, slot, fn, 0x04);
     cmd |= 0x0004; // Bus master
     cmd |= 0x0002; // Memory space
+    cmd |= 0x0001; // I/O space (legacy virtio BAR0 is an I/O BAR)
     pci_cfg_write16(bus, slot, fn, 0x04, cmd);
 }
 

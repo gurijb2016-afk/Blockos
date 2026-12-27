@@ -310,12 +310,11 @@ static size_t fread_locked(void*ptr,size_t sz,size_t nm,FILE*f){
     if(!f||!ptr||!sz)return 0;
     size_t want=sz*nm,got=0;
     unsigned char*dst=(unsigned char*)ptr;
-    if(f->ungot_has&&want){
-        *dst=f->ungot_ch;
-        f->ungot_has=0;
-        dst++;want--;got=1;
-        if(!want)return 1;
+    while(f->ungot_has&&want){
+        *dst++=f->ungot_buf[--f->ungot_has];
+        want--;got++;
     }
+    if(!want)return got/sz;
     if(want){
         ssize_t n=read(f->fd,dst,want);
         if(n<0){f->flags|=4;return got/sz;}
@@ -354,7 +353,7 @@ static size_t fwrite_locked(const void*ptr,size_t sz,size_t nm,FILE*f){
 static int fgetc_locked(FILE*f){
     unsigned char c;
     if(!f)return EOF;
-    if(f->ungot_has){f->ungot_has=0;return f->ungot_ch;}
+    if(f->ungot_has){return f->ungot_buf[--f->ungot_has];}
     return fread_locked(&c,1,1,f)==1?c:EOF;
 }
 
@@ -379,7 +378,7 @@ int fclose(FILE*f){if(!f){errno=22;return -1;}if(f==stdin||f==stdout||f==stderr)
 size_t fread(void*ptr,size_t sz,size_t nm,FILE*f){if(!f||!ptr||!sz)return 0;file_lock(f);size_t r=fread_locked(ptr,sz,nm,f);file_unlock(f);return r;}
 size_t fwrite(const void*ptr,size_t sz,size_t nm,FILE*f){if(!f||!ptr||!sz)return 0;file_lock(f);size_t r=fwrite_locked(ptr,sz,nm,f);file_unlock(f);return r;}
 int fgetc(FILE*f){if(!f)return EOF;file_lock(f);int r=fgetc_locked(f);file_unlock(f);return r;}
-int ungetc(int c,FILE*f){if(c==EOF||!f)return EOF;file_lock(f);if(f->ungot_has){file_unlock(f);return EOF;}f->ungot_ch=(unsigned char)c;f->ungot_has=1;f->flags&=~1u;file_unlock(f);return (unsigned char)c;}
+int ungetc(int c,FILE*f){if(c==EOF||!f)return EOF;file_lock(f);if(f->ungot_has>=sizeof(f->ungot_buf)){file_unlock(f);return EOF;}f->ungot_buf[f->ungot_has++]=(unsigned char)c;f->flags&=~1u;file_unlock(f);return (unsigned char)c;}
 int getc(FILE*f){return fgetc(f);}
 int fputc(int c,FILE*f){if(!f)return EOF;unsigned char x=(unsigned char)c;file_lock(f);size_t r=fwrite_locked(&x,1,1,f);file_unlock(f);return r==1?x:EOF;}
 int putc(int c,FILE*f){return fputc(c,f);}
@@ -388,7 +387,7 @@ int fputs(const char*s,FILE*f){if(!s||!f)return EOF;size_t n=strlen(s);file_lock
 int puts(const char*s){if(!s)return EOF;size_t n=strlen(s);unsigned char nl='\n';file_lock(stdout);size_t r1=fwrite_locked(s,1,n,stdout);size_t r2=(r1==n)?fwrite_locked(&nl,1,1,stdout):0;file_unlock(stdout);return (r1==n&&r2==1)?0:EOF;}
 int fileno(FILE*f){if(!f){errno=22;return -1;}return f->fd;}
 int fseek(FILE*f,off_t off,int whence){if(!f){errno=22;return -1;}file_lock(f);f->ungot_has=0;if(push_raw_locked(f)<0){file_unlock(f);return -1;}off_t r=lseek(f->fd,off,whence);if(r<0){file_unlock(f);return -1;}f->offset=r;f->flags&=~1u;file_unlock(f);return 0;}
-off_t ftell(FILE*f){if(!f){errno=22;return -1;}file_lock(f);off_t cur=lseek(f->fd,0,SEEK_CUR);if(cur>=0){cur+=(off_t)f->len;if(f->ungot_has&&cur>0)cur--;}file_unlock(f);return cur;}
+off_t ftell(FILE*f){if(!f){errno=22;return -1;}file_lock(f);off_t cur=lseek(f->fd,0,SEEK_CUR);if(cur>=0){cur+=(off_t)f->len;if(cur>=(off_t)f->ungot_has)cur-=(off_t)f->ungot_has;}file_unlock(f);return cur;}
 void rewind(FILE*f){if(f)fseek(f,0,SEEK_SET);}
 int feof(FILE*f){if(!f)return 0;file_lock(f);int r=(f->flags&1)!=0;file_unlock(f);return r;}
 int ferror(FILE*f){if(!f)return 1;file_lock(f);int r=(f->flags&4)!=0;file_unlock(f);return r;}

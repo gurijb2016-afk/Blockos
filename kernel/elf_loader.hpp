@@ -13,6 +13,7 @@ struct LoadResult {
     uint16_t phnum;
     uint16_t phentsize;
     bool     has_interp;
+    bool     linux_abi;      // EI_OSABI == 3 (Linux ABI): syscalls go through the Linux translation layer
     char     interp_path[256]; // valid only if has_interp
 };
 

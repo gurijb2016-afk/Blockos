@@ -42,6 +42,8 @@ const uint8_t* read_file(
     const char* name,
     uint32_t* out_size
 );
+/* Like read_file, but a lazily loaded file comes back as a fresh buffer the caller owns. */
+const uint8_t* read_file_owned(const char* name, uint32_t* out_size, bool* owned);
 
 bool create_file(
     const char* name,

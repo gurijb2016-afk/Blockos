@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "libc/include/stdio.h"
+#include "drivers/serial.hpp"
+#include "allocator.hpp"
+#define SERLOG(...) do{ char b_[256]; snprintf(b_,sizeof b_,__VA_ARGS__); serial::write_string(b_); }while(0)
 
 static const uint64_t PTE_PRESENT  = 1ULL << 0;
 static const uint64_t PTE_WRITABLE = 1ULL << 1;
@@ -17,9 +21,12 @@ static inline uint64_t idx(uint64_t v, int level) {
     return (v >> (12 + (level - 1) * 9)) & 0x1ffULL;
 }
 
+/* Frame accounting by the caller that asked for them: 0 other, 1 mmap, 2 brk. */
+uint64_t g_frame_stats[4] = {0,0,0,0};
+int g_frame_tag = 0;
 void* paging::alloc_page() {
     void* p = dma::alloc(4096, 4096);
-    if (p) memset(p, 0, 4096);
+    if (p) { memset(p, 0, 4096); g_frame_stats[g_frame_tag]++; }
     return p;
 }
 
@@ -278,11 +285,33 @@ bool paging::unmap_4k(uint64_t pml4_phys,uint64_t vaddr) {
 uint64_t paging::read_cr3(){uint64_t x; asm volatile("mov %%cr3,%0":"=r"(x)); return x & ADDR_MASK;}
 void paging::switch_pml4(uint64_t pml4_phys){asm volatile("mov %0,%%cr3"::"r"(pml4_phys&ADDR_MASK):"memory");}
 
+static bool walk_leaf(uint64_t pml4_phys, uint64_t vaddr, uint64_t*& out_pte);
+static void own_frame(void* p);
+
+/* All-or-nothing: on failure, unmap and free every page this call mapped, so a
+ * failed brk/mmap does not leave half-mapped ranges that make the next attempt fail. */
 bool paging::map_user_range(uint64_t pml4,uint64_t base,size_t len,uint64_t flags){
     if (!len || base+len<base) return false;
-    uint64_t a=base&PAGE_MASK, end=(base+len+0xfffULL)&PAGE_MASK;
-    if (end<a) return false;
-    for(;a<end;a+=0x1000){void* p=alloc_page(); if(!p) return false; if(!map_4k(pml4,a,(uint64_t)(uintptr_t)p,flags|PTE_USER)) return false;}
+    uint64_t start=base&PAGE_MASK, end=(base+len+0xfffULL)&PAGE_MASK;
+    if (end<start) return false;
+    uint64_t a=start;
+    for(;a<end;a+=0x1000){
+        void* p=alloc_page();
+        if(!p || !map_4k(pml4,a,(uint64_t)(uintptr_t)p,flags|PTE_USER)){
+            if(p) dma::free(p);
+            SERLOG("BLOCKOS-MAP fail va=0x%llx done=%llu of=%llu p=%d\n",(unsigned long long)a,(unsigned long long)((a-start)>>12),(unsigned long long)((end-start)>>12),p?1:0);
+            for(uint64_t r=start;r<a;r+=0x1000){
+                uint64_t* pte=nullptr;
+                if(walk_leaf(pml4,r,pte) && pte){
+                    void* f=(void*)(uintptr_t)(*pte & ADDR_MASK);
+                    unmap_4k(pml4,r);
+                    dma::free(f);
+                }
+            }
+            return false;
+        }
+        own_frame(p);
+    }
     return true;
 }
 
@@ -303,6 +332,26 @@ static bool walk_leaf(uint64_t pml4_phys, uint64_t vaddr, uint64_t*& out_pte) {
     out_pte = pt + idx(vaddr, 1);
     return true;
 }
+
+uint16_t paging::g_alloc_owner = 0;
+const char* (*g_map_name_lookup)(uint64_t, uint64_t*) = nullptr;
+static uint16_t g_frame_owner[262144];   /* one slot per 4 KB frame of the 1 GB kernel heap */
+static int frame_slot(uint64_t phys){ uint64_t b=allocator::heap_begin(); if(phys<b) return -1; uint64_t i=(phys-b)>>12; return i<262144?(int)i:-1; }
+static void own_frame(void* p){ int i=frame_slot((uint64_t)(uintptr_t)p); if(i>=0) g_frame_owner[i]=paging::g_alloc_owner; }
+bool paging::unmap_free(uint64_t pml4, uint64_t va, uint16_t pid){
+    uint64_t* pte=nullptr; uint64_t phys=0;
+    if(walk_leaf(pml4,va&PAGE_MASK,pte) && pte && (*pte & PTE_PRESENT)) phys=*pte & ADDR_MASK;
+    bool ok=unmap_4k(pml4,va&PAGE_MASK);
+    int i=phys?frame_slot(phys):-1;
+    if(i>=0 && pid && g_frame_owner[i]==pid){ g_frame_owner[i]=0; dma::free((void*)(uintptr_t)phys); }
+    return ok;
+}
+void paging::free_owned_frames(uint16_t pid){
+    if(!pid) return;
+    uint64_t b=allocator::heap_begin();
+    for(uint64_t i=0;i<262144;i++) if(g_frame_owner[i]==pid){ g_frame_owner[i]=0; dma::free((void*)(uintptr_t)(b+(i<<12))); }
+}
+uint64_t paging::pte_of(uint64_t pml4, uint64_t va){ uint64_t* pte=nullptr; if(!walk_leaf(pml4,va&PAGE_MASK,pte)) return 0; return *pte; }
 
 bool paging::protect_user_range(uint64_t pml4, uint64_t base, size_t len, uint64_t flags) {
     if (!pml4 || !len) return false;
@@ -451,6 +500,22 @@ bool paging::mark_framebuffer_wc(uint64_t phys_base, size_t len) {
     for (uint64_t p = start; p < end; p += 0x1000ULL) {
         if (!map_4k(cr3, p, p, PTE_WRITABLE | PTE_PWT)) /* PWT=1, PCD=0 -> PAT1 (WC) */
             return false;
+    }
+    return true;
+}
+
+/* Maps only the pages of [base,base+len) that are not present yet (used by mprotect for
+ * lazily reserved PROT_NONE ranges). Already-present pages keep their frames. */
+bool paging::map_user_missing(uint64_t pml4, uint64_t base, size_t len, uint64_t flags) {
+    if (!len || base+len<base) return false;
+    uint64_t start=base&PAGE_MASK, end=(base+len+0xfffULL)&PAGE_MASK;
+    for(uint64_t a=start;a<end;a+=0x1000){
+        uint64_t* pte=nullptr;
+        if(walk_leaf(pml4,a,pte) && pte && (*pte & PTE_PRESENT)) continue;
+        void* p=alloc_page();
+        if(!p) return false;
+        if(!map_4k(pml4,a,(uint64_t)(uintptr_t)p,flags|PTE_USER)){ dma::free(p); return false; }
+        own_frame(p);
     }
     return true;
 }

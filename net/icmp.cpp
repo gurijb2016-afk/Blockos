@@ -4,6 +4,8 @@
 
 namespace blockos::net {
 
+PingState g_ping_state{};
+
 struct IcmpHeader {
     uint8_t type;
     uint8_t code;
@@ -16,6 +18,11 @@ void icmp_receive(const IPv4Address& src, const void* packet, size_t len) {
     if (len < sizeof(IcmpHeader)) return;
     const auto* in = static_cast<const IcmpHeader*>(packet);
     if (checksum(packet, len) != 0) return;
+    if (in->type == 0 && in->code == 0) {                 /* echo reply to one of our requests */
+        if (g_ping_state.armed && ntohs(in->id) == g_ping_state.id && ntohs(in->seq) == g_ping_state.seq)
+            g_ping_state.replied = true;
+        return;
+    }
     if (in->type != 8 || in->code != 0) return;
 
     uint8_t reply[1500];

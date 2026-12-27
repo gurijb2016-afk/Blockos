@@ -36,6 +36,7 @@ int tcp_receive(int handle,
                 size_t len);
 
 int tcp_close(int handle);
+bool tcp_is_established(int handle);
 
 void tcp_receive(const IPv4Address& src,
                  const void* packet,

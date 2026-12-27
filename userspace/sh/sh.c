@@ -344,12 +344,21 @@ static void run_external(char* line) {
         line[--len] = 0;
         while (len > 0 && line[len - 1] == ' ') line[--len] = 0;
     }
+    /* Double quotes group a word (quotes removed), as "sh -c" callers such as
+     * the X server's xkbcomp launcher need: "/usr/bin/xkbcomp" "-R/dir" ... */
     while (*p && argc < MAX_ARGS) {
         while (*p == ' ') p++;
         if (!*p) break;
         argv[argc++] = p;
-        while (*p && *p != ' ') p++;
-        if (*p) *p++ = 0;
+        char* w = p;
+        int inq = 0;
+        while (*p && (inq || *p != ' ')) {
+            if (*p == '"') { inq = !inq; p++; continue; }
+            *w++ = *p++;
+        }
+        int more = (*p != 0);   /* stopped at a space: skip it below (*w = 0 may overwrite it) */
+        *w = 0;
+        if (more) p++;
     }
     argv[argc] = 0;
     if (argc == 0) return;
@@ -434,8 +443,16 @@ static void run(char* line) {
 }
 
 int main(int argc, char** argv, char** envp) {
-    (void)argc; (void)argv; (void)envp;
+    (void)envp;
     char line[256];
+    /* "sh -c <command>": run one command line and exit (used by popen-style launchers). */
+    if (argc >= 3 && argv[1][0] == '-' && argv[1][1] == 'c' && argv[1][2] == 0) {
+        size_t n = 0;
+        while (argv[2][n] && n < sizeof line - 1) { line[n] = argv[2][n]; n++; }
+        line[n] = 0;
+        run(line);
+        return 0;
+    }
     refresh_cwd();
     tty_setup();
     out("BlockOS shell. Type 'help'.\n");

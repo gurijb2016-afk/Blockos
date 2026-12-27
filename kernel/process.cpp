@@ -2,6 +2,7 @@
 #include "elf_loader.hpp"
 #include "arch/86_64x/paging.hpp"
 #include "vfs.hpp"
+#include "allocator.hpp"
 #include <string.h>
 
 extern "C" void blockos_user_enter(uint64_t entry, uint64_t stack, uint64_t pml4, uint64_t fs_base);
@@ -76,8 +77,9 @@ Process* spawn(const void* elf, size_t size, const char* path) {
     p->brk_base = 0x0000000200000000ULL;
     p->brk_current = p->brk_base;
     p->brk_mapped = 0;
-    p->mmap_next = 0x0000000100000000ULL;
+    p->mmap_next = 0x0000000300000000ULL;
     p->has_interp = main_image.has_interp;
+    p->linux_abi = main_image.linux_abi;
     p->real_entry = 0;
     p->exit_code = 0;
     /* stdin/stdout/stderr are process-local descriptors. Their data fields
@@ -93,9 +95,11 @@ Process* spawn(const void* elf, size_t size, const char* path) {
          * argc, argv[], envp[], and auxv. A blank mapped stack (or merely
          * STACK_TOP-16) leaves crt0 reading garbage as argc/argv. */
         const char* argv[1] = { path ? path : "/bin/sh" };
-        const char* envp[2] = {
+        const char* envp[4] = {
             "PATH=/system/bin:/bin",
-            "HOME=/root"
+            "HOME=/root",
+            "USER=root",
+            "LOGNAME=root"
         };
         start_rsp = elf_loader::build_initial_stack(
             pml4, STACK_TOP, STACK_PAGES, argv, 1, envp, 2,
@@ -122,6 +126,8 @@ Process* spawn(const void* elf, size_t size, const char* path) {
             "XDG_SESSION_TYPE=x11",
             "XDG_CURRENT_DESKTOP=GNOME",
             "HOME=/root",
+            "USER=root",
+            "LOGNAME=root",
             "PATH=/system/bin:/bin",
             nullptr
         };
@@ -219,6 +225,7 @@ Process* fork_like(Process* parent, const TrapFrame& parent_frame, bool vfork_mo
     child->brk_mapped = parent->brk_mapped;
     child->mmap_next = parent->mmap_next;
     child->has_interp = parent->has_interp;
+    child->linux_abi = parent->linux_abi;
     child->real_entry = parent->real_entry;
     child->wake_deadline_ms = 0;
     child->exit_code = 0;
@@ -229,12 +236,24 @@ Process* fork_like(Process* parent, const TrapFrame& parent_frame, bool vfork_mo
     memcpy(child->name, parent->name, sizeof(child->name));
     memcpy(child->cwd, parent->cwd, sizeof(child->cwd));
     memcpy(child->fds, parent->fds, sizeof(child->fds));
+    /* Owned fd buffers must not be shared: either side may close (and free) its fd. */
+    for (size_t i = 0; i < MAX_RUNTIME_FDS; i++) {
+        RuntimeFd& c = child->fds[i];
+        if (!(c.used && c.owns_data && c.data && c.size)) continue;
+        uint8_t* nb = static_cast<uint8_t*>(allocator::alloc((size_t)c.size));
+        if (!nb) { c = {}; continue; }
+        for (uint64_t k = 0; k < c.size; ++k) nb[k] = c.data[k];
+        c.data = nb;
+    }
     memcpy(child->signal_handlers, parent->signal_handlers, sizeof(child->signal_handlers));
     memcpy(child->signal_flags, parent->signal_flags, sizeof(child->signal_flags));
     child->signal_mask = parent->signal_mask;
     child->saved_frame = parent_frame;
     child->saved_frame.rax = 0;
     child->frame_valid = true;
+    /* Live FPU/SSE registers still belong to the parent here: inherit them. */
+    fpu_save_area(child->fpu_state);
+    child->fpu_valid = true;
     child->state = State::READY;
     return child;
 }

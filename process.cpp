@@ -75,7 +75,7 @@ Process* spawn(const void* elf, size_t size, const char* path) {
     p->cwd[0] = '/'; p->cwd[1] = 0;
     p->brk_base = 0x0000000200000000ULL;
     p->brk_current = p->brk_base;
-    p->mmap_next = 0x0000000100000000ULL;
+    p->mmap_next = 0x0000000300000000ULL;
     p->has_interp = main_image.has_interp;
     p->real_entry = 0;
     p->exit_code = 0;

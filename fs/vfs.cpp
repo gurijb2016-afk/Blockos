@@ -2,6 +2,7 @@
 #include "libc/include/string.h"
 #include "fs/vfs.hpp"
 #include "fs/initramfs.hpp"
+#include "fs/arch_ext4.hpp"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -26,6 +27,11 @@ struct vfs_entry
 
     vfs::DeviceNodeInfo device_info;
     bool has_device_info;
+
+    /* Lazy /usr entries backed by the rootfs ext4 image (fs/arch_ext4). */
+    uint32_t arch_ino;
+    bool arch_lazy;             /* file data not yet read from disk */
+    bool arch_children_loaded;  /* directory listing already materialized */
 
     vfs_entry* next;
 };
@@ -112,6 +118,187 @@ static bool normalize_path(
     return true;
 }
 
+static vfs_entry* allocate_entry(
+    const char* path,
+    vfs::NodeType type);
+
+static vfs_entry* scan_entry(const char* normalized)
+{
+    vfs_entry* current = vfs_root;
+
+    while (current)
+    {
+        if (current->name &&
+            string_equal(current->name, normalized))
+        {
+            return current;
+        }
+
+        current = current->next;
+    }
+
+    return nullptr;
+}
+
+/* True for /usr and everything below it: served lazily from the rootfs image. */
+static bool arch_domain(const char* p)
+{
+    if (string_equal(p, "/usr") || string_equal(p, "/lib") || string_equal(p, "/lib64"))
+        return true;
+    if (p[0] == '/' && p[1] == 'u' && p[2] == 's' && p[3] == 'r' && p[4] == '/')
+        return true;
+    if (p[0] == '/' && p[1] == 'l' && p[2] == 'i' && p[3] == 'b' && p[4] == '/')
+        return true;
+    if (p[0] == '/' && p[1] == 'l' && p[2] == 'i' && p[3] == 'b' && p[4] == '6' && p[5] == '4' && p[6] == '/')
+        return true;
+    /* pacman configuration and its local database: /etc/pacman.conf, /etc/pacman.d/...,
+     * /var/lib/pacman/... are served from the rootfs image too. */
+    auto starts = [](const char* s, const char* pre) {
+        while (*pre) { if (*s != *pre) return false; ++s; ++pre; }
+        return true;
+    };
+    /* /etc is served from the rootfs image as well (passwd, nsswitch.conf, ld.so.cache, ...). */
+    if (string_equal(p, "/etc") || starts(p, "/etc/")) return true;
+    if (starts(p, "/etc/pacman")) return true;
+    if (starts(p, "/var/lib/pacman")) return true;
+    if (starts(p, "/var/cache/pacman")) return true;
+    return false;
+}
+
+/* Set while materializing, so the allocation path inside it does not recurse. */
+static bool g_arch_busy = false;
+
+static void arch_parent_of(const char* path, char* out, size_t max)
+{
+    size_t len = string_length(path);
+    size_t cut = len;
+    while (cut > 1 && path[cut - 1] != '/')
+        --cut;
+    if (cut <= 1) {
+        out[0] = '/';
+        out[1] = 0;
+        return;
+    }
+    size_t n = cut - 1;
+    if (n >= max)
+        n = max - 1;
+    for (size_t i = 0; i < n; ++i)
+        out[i] = path[i];
+    out[n] = 0;
+}
+
+static vfs_entry* arch_add_node(const char* path, const arch_ext4::Node& n)
+{
+    vfs::NodeType t = (n.kind == arch_ext4::KIND_DIR) ? vfs::NODE_DIRECTORY : vfs::NODE_FILE;
+    vfs_entry* e = allocate_entry(path, t);
+    if (!e)
+        return nullptr;
+
+    e->mode = n.mode;
+    e->uid = n.uid;
+    e->gid = n.gid;
+    e->arch_ino = n.ino;
+
+    if (n.kind == arch_ext4::KIND_SYMLINK) {
+        char target[512];
+        if (arch_ext4::read_link(n.ino, target, sizeof(target))) {
+            size_t len = string_length(target);
+            char* copy = static_cast<char*>(allocator::alloc(len + 1));
+            if (copy) {
+                for (size_t i = 0; i <= len; ++i)
+                    copy[i] = target[i];
+                e->symlink_target = copy;
+            }
+        }
+        e->mode = 0777u;
+    } else if (n.kind == arch_ext4::KIND_FILE) {
+        e->size = (uint32_t)n.size;
+        e->arch_lazy = n.size > 0;
+    }
+    return e;
+}
+
+static void arch_ensure_children(const char* dir);
+
+/* Makes sure the entry for path can exist: its parent directory is loaded. */
+static void arch_materialize(const char* path)
+{
+    if (string_equal(path, "/usr")) {
+        if (!scan_entry("/usr")) {
+            arch_ext4::Node n;
+            if (arch_ext4::stat_path("/usr", true, &n) && n.kind == arch_ext4::KIND_DIR)
+                arch_add_node("/usr", n);
+        }
+        return;
+    }
+    /* Root-level links to /usr (lib, lib64) are served as directories holding the
+     * target's listing: a symlink entry cannot hold children in this VFS. */
+    if (string_equal(path, "/lib") || string_equal(path, "/lib64")) {
+        if (!scan_entry(path)) {
+            arch_ext4::Node n;
+            if (arch_ext4::stat_path(path, true, &n) && n.kind == arch_ext4::KIND_DIR) {
+                n.kind = arch_ext4::KIND_DIR;
+                arch_add_node(path, n);
+            }
+        }
+        return;
+    }
+    char parent[VFS_MAX_PATH];
+    arch_parent_of(path, parent, sizeof(parent));
+    arch_ensure_children(parent);
+}
+
+struct ArchChildCtx {
+    const char* dir;
+};
+
+static bool arch_child_cb(void* vctx, const char* name, uint32_t ino, uint8_t)
+{
+    const ArchChildCtx* c = static_cast<const ArchChildCtx*>(vctx);
+    char path[VFS_MAX_PATH];
+    size_t dlen = string_length(c->dir);
+    size_t nlen = string_length(name);
+    if (dlen + 1 + nlen + 1 > sizeof(path))
+        return true;
+    size_t k = 0;
+    for (size_t i = 0; i < dlen; ++i)
+        path[k++] = c->dir[i];
+    if (!(dlen == 1 && c->dir[0] == '/'))
+        path[k++] = '/';
+    for (size_t i = 0; i < nlen; ++i)
+        path[k++] = name[i];
+    path[k] = 0;
+
+    if (scan_entry(path))
+        return true;
+
+    arch_ext4::Node n;
+    if (arch_ext4::node_of(ino, &n))
+        arch_add_node(path, n);
+    return true;
+}
+
+static void arch_ensure_children(const char* dir)
+{
+    vfs_entry* e = scan_entry(dir);
+    if (!e) {
+        arch_materialize(dir);
+        e = scan_entry(dir);
+        if (!e)
+            return;
+    }
+    if (e->arch_children_loaded)
+        return;
+    e->arch_children_loaded = true;
+
+    arch_ext4::Node dn;
+    if (!arch_ext4::stat_path(dir, true, &dn) || dn.kind != arch_ext4::KIND_DIR)
+        return;
+
+    ArchChildCtx ctx{dir};
+    arch_ext4::list_dir(dn.ino, arch_child_cb, &ctx);
+}
+
 static vfs_entry* find_entry(const char* path)
 {
     if (!path)
@@ -127,20 +314,15 @@ static vfs_entry* find_entry(const char* path)
         return nullptr;
     }
 
-    vfs_entry* current = vfs_root;
+    vfs_entry* found = scan_entry(normalized);
+    if (found || g_arch_busy || !arch_domain(normalized))
+        return found;
 
-    while (current)
-    {
-        if (current->name &&
-            string_equal(current->name, normalized))
-        {
-            return current;
-        }
-
-        current = current->next;
-    }
-
-    return nullptr;
+    g_arch_busy = true;
+    arch_materialize(normalized);
+    g_arch_busy = false;
+    vfs_entry* got = scan_entry(normalized);
+    return got;
 }
 
 static bool parent_exists(const char* path)
@@ -244,6 +426,9 @@ static vfs_entry* allocate_entry(
     entry->symlink_target = nullptr;
     entry->device_info = {};
     entry->has_device_info = false;
+    entry->arch_ino = 0;
+    entry->arch_lazy = false;
+    entry->arch_children_loaded = false;
     entry->next = nullptr;
 
     if (!vfs_root)
@@ -478,6 +663,35 @@ const char* name_at(size_t idx)
     return nullptr;
 }
 
+const uint8_t* read_file_owned(const char* name, uint32_t* out_size, bool* owned)
+{
+    if (owned) *owned = false;
+    if (out_size) *out_size = 0;
+    if (!name) return nullptr;
+    vfs_entry* entry = find_entry(name);
+    if (!entry || entry->type != NODE_FILE) return nullptr;
+    if (entry->arch_lazy && !entry->data)
+    {
+        uint8_t* buf = static_cast<uint8_t*>(allocator::alloc(entry->size));
+        if (!buf) return nullptr;
+        if (!arch_ext4::read_data(entry->arch_ino, buf, entry->size)) { allocator::free(buf); return nullptr; }
+        if (out_size) *out_size = entry->size;
+        if (owned) *owned = true;
+        return buf;
+    }
+    /* Cached data is shared with every open fd and is freed by write_file/truncate_file.
+     * Callers that keep the pointer get a private copy so it can never dangle. */
+    uint32_t sz = 0;
+    const uint8_t* src = read_file(name, &sz);
+    if (out_size) *out_size = sz;
+    if (!src || sz == 0) return src;
+    uint8_t* copy = static_cast<uint8_t*>(allocator::alloc(sz));
+    if (!copy) return nullptr;
+    for (uint32_t i = 0; i < sz; ++i) copy[i] = src[i];
+    if (owned) *owned = true;
+    return copy;
+}
+
 const uint8_t* read_file(
     const char* name,
     uint32_t* out_size)
@@ -490,11 +704,22 @@ const uint8_t* read_file(
 
     vfs_entry* entry = find_entry(name);
 
-    if (!entry)
-        return nullptr;
+    if (!entry) { return nullptr; }
 
-    if (entry->type != NODE_FILE)
-        return nullptr;
+    if (entry->type != NODE_FILE) { return nullptr; }
+
+    if (entry->arch_lazy && !entry->data)
+    {
+        uint8_t* buf = static_cast<uint8_t*>(allocator::alloc(entry->size));
+        if (!buf) { return nullptr; }
+        if (!arch_ext4::read_data(entry->arch_ino, buf, entry->size))
+        {
+            allocator::free(buf);
+            return nullptr;
+        }
+        entry->data = buf;
+        entry->arch_lazy = false;
+    }
 
     if (out_size)
         *out_size = entry->size;
@@ -614,7 +839,22 @@ bool write_file_at(const char* name, uint64_t offset, const uint8_t* data, uint3
     bool ok=write_file(name,buf,new_size); if(buf) allocator::free(buf); if(!ok) return false; if(new_offset)*new_offset=end; return true;
 }
 
-bool truncate_file(const char* name,uint32_t size){ return name && write_file(name,nullptr,size); }
+bool truncate_file(const char* name,uint32_t size){
+    if(!name) return false;
+    if(size==0) return write_file(name,nullptr,0);
+    /* Growing or shrinking to a non-zero size: write a zero-filled buffer that keeps the old prefix. */
+    uint8_t* buf=static_cast<uint8_t*>(allocator::alloc(size));
+    if(!buf) return false;
+    for(uint32_t i=0;i<size;i++) buf[i]=0;
+    vfs_entry* e=find_entry(name);
+    if(e && e->type==NODE_FILE && e->data){
+        uint32_t n=e->size<size?e->size:size;
+        for(uint32_t i=0;i<n;i++) buf[i]=e->data[i];
+    }
+    bool ok=write_file(name,buf,size);
+    allocator::free(buf);
+    return ok;
+}
 
 bool exists(const char* path)
 {
@@ -661,6 +901,9 @@ size_t directory_entry_count(const char* directory)
     char prefix[VFS_MAX_PATH];
     if (!normalize_path(directory, prefix, sizeof(prefix)))
         return 0;
+    /* Lazy image directories (/usr, /etc/pacman*, /var/lib/pacman): load children before counting. */
+    if (!g_arch_busy && arch_domain(prefix))
+        arch_ensure_children(prefix);
     size_t plen = string_length(prefix);
     if (plen > 1 && prefix[plen - 1] == '/')
         prefix[--plen] = 0;
@@ -687,6 +930,9 @@ const char* directory_entry_name(const char* directory, size_t index)
     if (!directory || !is_directory(directory)) return nullptr;
     char prefix[VFS_MAX_PATH];
     if (!normalize_path(directory, prefix, sizeof(prefix))) return nullptr;
+    /* Lazy image directories: load children before listing (same as directory_entry_count). */
+    if (!g_arch_busy && arch_domain(prefix))
+        arch_ensure_children(prefix);
     size_t plen = string_length(prefix);
     if (plen > 1 && prefix[plen - 1] == '/') prefix[--plen] = 0;
     size_t cur = 0;

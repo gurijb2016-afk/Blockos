@@ -25,6 +25,7 @@ enum {
     __SYS_accept = 28, __SYS_accept4 = 29, __SYS_connect = 30, __SYS_sendto = 31,
     __SYS_recvfrom = 32, __SYS_shutdown = 33, __SYS_setsockopt = 34, __SYS_getsockopt = 35,
     __SYS_epoll_create1 = 36, __SYS_epoll_ctl = 37, __SYS_epoll_wait = 38,
+    __SYS_timerfd_create = 115, __SYS_timerfd_settime = 116, __SYS_timerfd_gettime = 117, __SYS_signalfd4 = 118, __SYS_inotify_init1 = 119, __SYS_inotify_add_watch = 120, __SYS_inotify_rm_watch = 121,
     __SYS_poll = 39, __SYS_fcntl = 65, __SYS_dup = 66, __SYS_dup2 = 67,
     __SYS_arch_prctl = 83, __SYS_socketpair = 84, __SYS_sendmsg = 85, __SYS_recvmsg = 86,
     __SYS_rseq = 87, __SYS_stat = 23, __SYS_lstat = 24,

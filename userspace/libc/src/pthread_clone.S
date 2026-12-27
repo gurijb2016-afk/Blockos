@@ -3,6 +3,12 @@
 .type __blockos_clone_and_start,@function
 /* rdi=start_routine, rsi=arg, rdx=child_stack_top, rcx=tls, r8=ThreadStart record */
 __blockos_clone_and_start:
+    /* Callee-saved registers: the parent path returns to C, so restore them there. */
+    push %rbx
+    push %r12
+    push %r13
+    push %r14
+    push %r15
     mov %rdi,%r12
     mov %rsi,%r13
     mov %rdx,%r14
@@ -44,5 +50,10 @@ __blockos_clone_and_start:
 1:  hlt
     jmp 1b
 .parent:
+    pop %r15
+    pop %r14
+    pop %r13
+    pop %r12
+    pop %rbx
     ret
 .size __blockos_clone_and_start,.-__blockos_clone_and_start

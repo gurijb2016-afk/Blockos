@@ -42,6 +42,9 @@ const uint8_t* read_file(
     const char* name,
     uint32_t* out_size
 );
+/* Like read_file, but a lazily loaded file is returned as a fresh buffer the caller owns
+ * (*owned=true, freed with allocator::free) instead of being cached in the vfs entry. */
+const uint8_t* read_file_owned(const char* name, uint32_t* out_size, bool* owned);
 
 bool create_file(
     const char* name,

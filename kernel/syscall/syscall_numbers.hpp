@@ -124,6 +124,12 @@ enum Number : std::uint64_t {
     SYS_timerfd_settime = 116,
     SYS_timerfd_gettime = 117,
     SYS_signalfd4 = 118,
+    SYS_inotify_init1 = 119,
+    SYS_inotify_add_watch = 120,
+    SYS_inotify_rm_watch = 121,
+    SYS_link = 122,
+    SYS_wincall = 123,
+    SYS_netping = 124,
     SYS_unknown = 0xFFFFFFFFFFFFFFFFULL
 };
 

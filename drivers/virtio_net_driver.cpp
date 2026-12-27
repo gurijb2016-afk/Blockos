@@ -22,7 +22,8 @@ constexpr uint16_t TX_QUEUE = 1;
 constexpr uint16_t RX_QUEUE_REQUESTED = 128;
 constexpr uint16_t TX_QUEUE_REQUESTED = 128;
 constexpr uint32_t RX_BUFFER_SIZE = 2048;
-constexpr uint32_t VIRTIO_NET_HDR_SIZE = 10;
+static uint32_t g_hdr_size = 12; // 12 = virtio_net_hdr_v1 (modern), 10 = legacy
+#define VIRTIO_NET_HDR_SIZE g_hdr_size
 constexpr uint64_t VIRTIO_NET_F_MAC = 1ULL << 5;
 constexpr uint8_t STATUS_DRIVER_OK = 0x04;
 constexpr uint8_t STATUS_FAILED = 0x80;
@@ -146,6 +147,7 @@ bool init()
         return false;
     }
 
+    g_hdr_size = g_device.modern ? 12u : 10u;
     if (!virtio_common::device_init(&g_device, VIRTIO_NET_F_MAC)) {
         Print((CHAR16*)L"virtio-net: feature negotiation failed\n");
         fail_device();
@@ -169,8 +171,10 @@ bool init()
         return false;
     }
 
-    g_rx_size = rx_max > RX_QUEUE_REQUESTED ? RX_QUEUE_REQUESTED : rx_max;
-    g_tx_size = tx_max > TX_QUEUE_REQUESTED ? TX_QUEUE_REQUESTED : tx_max;
+    /* Legacy virtio-pci fixes the ring size to the device maximum and lays out the used ring
+     * for that size, so the queue memory must be sized from the device maximum too. */
+    g_rx_size = rx_max;
+    g_tx_size = tx_max;
     if (g_rx_size > 256) g_rx_size = 256;
     if (g_tx_size > 256) g_tx_size = 256;
 
@@ -252,7 +256,9 @@ bool send_packet(const void* data, unsigned len)
     lock_net();
     reclaim_tx();
 
-    const size_t total = VIRTIO_NET_HDR_SIZE + len;
+    // Ethernet minimum frame size is 60 bytes (without FCS); pad short frames (e.g. ARP = 42 bytes).
+    const unsigned wire_len = len < 60u ? 60u : len;
+    const size_t total = VIRTIO_NET_HDR_SIZE + wire_len;
     for (uint16_t i = 0; i < g_tx_size; ++i) {
         if (g_tx_slots[i].buf)
             continue;
@@ -263,7 +269,7 @@ bool send_packet(const void* data, unsigned len)
             return false;
         }
 
-        memset(packet, 0, VIRTIO_NET_HDR_SIZE);
+        memset(packet, 0, total);
         memcpy(static_cast<uint8_t*>(packet) + VIRTIO_NET_HDR_SIZE, data, len);
         virtqueue_ops::set_descriptor(
             &g_tx_vq,

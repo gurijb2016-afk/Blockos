@@ -1,3 +1,7 @@
+#include "drivers/serial.hpp"
+#include "libc/include/stdio.h"
+extern uint64_t g_frame_stats[4];
+#define ALLOC_FAILLOG(tag,sz,al) do{ static int nf_=0; if(++nf_<=20){ char b_[200]; snprintf(b_,sizeof b_,"BLOCKOS-ALLOCFAIL %s heap_off=0x%llx heap_size=0x%llx frames other=%llu mmap=%llu brk=%llu\n",tag,(unsigned long long)heap_off,(unsigned long long)heap_size,(unsigned long long)g_frame_stats[0],(unsigned long long)g_frame_stats[1],(unsigned long long)g_frame_stats[2]); serial::write_string(b_);} }while(0)
 #include "allocator.hpp"
 #include "spinlock.hpp"
 
@@ -11,6 +15,8 @@ static Blockos::Spinlock g_heap_lock;
 static uint8_t* heap_base = nullptr;
 static size_t heap_size = 0;
 static size_t heap_off = 0;
+/* Next-fit hint: where the last allocation was placed. Reset by free(). */
+static size_t g_hint = 0;
 
 static allocator::AllocRecord record{};
 
@@ -88,6 +94,7 @@ void* alloc(size_t size, size_t align)
 
     if (!heap_base || size > heap_size || !is_power_of_2(align))
     {
+        ALLOC_FAILLOG("early",size,align);
         record.alloc_failed++;
         return nullptr;
     }
@@ -98,9 +105,17 @@ void* alloc(size_t size, size_t align)
 
     // Scan the heap for the first free block that is large enough to satisfy the
     // request and meets the alignment requirement
-    size_t scan = 0;
-    while (scan < heap_off)
+    size_t scan = (g_hint < heap_off) ? g_hint : 0;
+    bool wrapped = false;
+    for (;;)
     {
+        if (scan >= heap_off)
+        {
+            if (g_hint == 0 || wrapped) break;
+            scan = 0;
+            wrapped = true;
+        }
+        if (wrapped && scan >= g_hint) break;
         header* h = (header*) (heap_base + scan);
 
         if (h->isFree)
@@ -148,6 +163,7 @@ void* alloc(size_t size, size_t align)
                 h2->size = new_block_size;
                 h2->isFree = false;
                 record_alloc(new_block_size);
+                g_hint = lead_in_offset + new_block_size;
                 return h2 +
                        1; // Return pointer to the payload, which is after the header
             }
@@ -166,6 +182,7 @@ void* alloc(size_t size, size_t align)
 
     if (block_length > heap_size || off > heap_size - block_length)
     {
+        ALLOC_FAILLOG("tail",size,align);
         record.alloc_failed++;
         return nullptr;
     }
@@ -188,8 +205,10 @@ void* alloc(size_t size, size_t align)
     return h + 1;
 }
 
+
 void free(void* ptr)
 {
+    g_hint = 0;
     if (!ptr) return; // freeing nullptr is legal and is not an error
     Blockos::ScopedLock guard(g_heap_lock);
     if (!heap_base || reinterpret_cast<uintptr_t>(ptr) < reinterpret_cast<uintptr_t>(heap_base) + sizeof(header))

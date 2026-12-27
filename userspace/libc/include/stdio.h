@@ -17,8 +17,8 @@ struct FILE {
     size_t pos;
     size_t len;
     off_t offset;
-    unsigned char ungot_has;   /* one-character pushback for ungetc() */
-    unsigned char ungot_ch;
+    unsigned char ungot_has;   /* number of pushed-back bytes for ungetc() (stack, top = ungot_buf[ungot_has-1]) */
+    unsigned char ungot_buf[8];
     volatile unsigned int lock;
 };
 

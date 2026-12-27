@@ -26,6 +26,8 @@ struct Entry {
 
 static Entry cache[16]{};
 
+static void learn(const IPv4Address& ip, const uint8_t mac[6]);
+
 void arp_init() {
     memset(cache, 0, sizeof(cache));
 }

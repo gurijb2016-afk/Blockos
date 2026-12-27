@@ -21,6 +21,7 @@ struct RuntimeFd {
     uint64_t size;
     uint64_t off;
     char path[256];
+    bool owns_data;  /* true when data is a private buffer freed on close */
 };
 
 constexpr size_t MAX_RUNTIME_FDS = 128;
@@ -30,6 +31,7 @@ struct Process {
     State state;
     TaskContext context;
     bool has_interp;
+    bool linux_abi;             /* Linux-ABI process: syscalls are translated from Linux numbers */
     uint64_t real_entry;
 
     /* POSIX/Linux-style thread/runtime state. Threads share their leader's
@@ -73,7 +75,21 @@ struct Process {
      * special "first run" case. */
     TrapFrame saved_frame;
     bool frame_valid;
+
+    /* x87/SSE/MXCSR state of this task (FXSAVE layout). Saved on every
+     * switch away from the task and restored on every switch to it. The
+     * kernel itself is built with -mno-sse, so only user code touches it. */
+    alignas(16) uint8_t fpu_state[512];
+    bool fpu_valid;
 };
+
+/* FXSAVE/FXRSTOR helpers. Safe in kernel code: they do not use SSE regs. */
+inline void fpu_save_area(uint8_t* area) {
+    asm volatile("fxsave64 (%0)" :: "r"(area) : "memory");
+}
+inline void fpu_restore_area(const uint8_t* area) {
+    asm volatile("fxrstor64 (%0)" :: "r"(area) : "memory");
+}
 
 void init();
 

@@ -18,6 +18,7 @@ DECLARE_CMD(forth_enter)
 DECLARE_CMD(mkdir)
 DECLARE_CMD(cd)
 DECLARE_CMD(uptime)
+DECLARE_CMD(ping)
 
 static const CommandEntry commands[] = {
     {"clear", clear_main, "Clear the console."},
@@ -30,7 +31,8 @@ static const CommandEntry commands[] = {
     {"forth", forth_enter_main, "Enter the Forth interpreter."},
     {"mkdir", mkdir_main, "Create a directory in the FAT32 root directory."},
     {"cd", cd_main, "Change the current working directory."},
-    {"uptime", uptime_main, "Show time elapsed since the timer started."}};
+    {"uptime", uptime_main, "Show time elapsed since the timer started."},
+    {"ping", ping_main, "Send ICMP echo requests to an IPv4 address."}};
 
 static constexpr size_t COMMAND_COUNT = sizeof(commands) / sizeof(commands[0]);
 
